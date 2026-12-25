@@ -1,0 +1,108 @@
+name: Agentic company shift
+description: Runs one shift of the company for the app repo that calls it, then saves its state and reports.
+inputs:
+  config: {description: Path of the app's company.json, default: company.json}
+  play-key: {description: Play service-account JSON for this app, required: true}
+  gemini-key: {description: Gemini API key, required: false, default: ''}
+  github-token: {description: Token that can write issues and contents, required: true}
+  healthcheck-url: {description: healthchecks.io ping URL, required: false, default: ''}
+  force: {description: 'Run a task now: page, listing, strategy, devqueue, release, buildcheck; nopost skips the post', required: false, default: ''}
+  state-branch: {description: Branch that holds the company's memory for this app, default: company-state}
+  social-secrets: {description: 'toJSON(secrets) from the calling workflow: platform tokens and release signing files', required: false, default: '{}'}
+  paused: {description: "The room's COMPANY_PAUSED variable; 'true' skips the whole shift", required: false, default: ''}
+  repo-root: {description: Folder of the app's code inside the workspace, used for fix briefs and pages, default: .}
+runs:
+  using: composite
+  steps:
+    - name: Start heartbeat
+      if: inputs.healthcheck-url != ''
+      shell: bash
+      env: {HC: '${{ inputs.healthcheck-url }}'}
+      run: curl -fsS -m 10 --retry 3 "$HC/start" >/dev/null || true
+
+    - name: Load memory
+      shell: bash
+      env: {GH_TOKEN: '${{ inputs.github-token }}', BRANCH: '${{ inputs.state-branch }}'}
+      run: |
+        remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+        state="$RUNNER_TEMP/company-state"
+        if git ls-remote --exit-code --heads "$remote" "$BRANCH" >/dev/null; then
+          git clone -q --depth 1 --branch "$BRANCH" "$remote" "$state"
+        else
+          mkdir -p "$state" && git -C "$state" init -q -b "$BRANCH" && git -C "$state" remote add origin "$remote"
+        fi
+
+    - name: Write the key
+      shell: bash
+      env: {PLAY_SA: '${{ inputs.play-key }}'}
+      run: umask 077 && printf '%s' "$PLAY_SA" > "$RUNNER_TEMP/sa.json"
+
+    - name: Video tools
+      shell: bash
+      run: command -v ffmpeg >/dev/null || timeout 180 sudo sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends ffmpeg' || true
+
+    - name: Shift
+      shell: bash
+      env:
+        GEMINI_API_KEY: ${{ inputs.gemini-key }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        REPO_OWNER: ${{ github.repository_owner }}
+        FORCE: ${{ inputs.force }}
+        CONFIG: ${{ inputs.config }}
+        ROOT: ${{ inputs.repo-root }}
+        SOCIAL_SECRETS: ${{ inputs.social-secrets }}
+        PAUSED: ${{ inputs.paused }}
+        TOOLKIT_SHA: ${{ github.action_ref }}
+      run: |
+        if [ "$PAUSED" = true ] || [ -f "$GITHUB_ACTION_PATH/PAUSED" ]; then
+          echo "Company paused ($([ -f "$GITHUB_ACTION_PATH/PAUSED" ] && echo 'all apps, PAUSED file in the toolkit' || echo 'this app, COMPANY_PAUSED variable')); nothing done."
+          exit 0
+        fi
+        force=()
+        case "$FORCE" in page|listing|strategy|nopost|devqueue|release|buildcheck) force=(--force "$FORCE");; esac
+        PYTHONPATH="$GITHUB_ACTION_PATH" python3 -m company.run --config "$GITHUB_WORKSPACE/$CONFIG" \
+          --key "$RUNNER_TEMP/sa.json" --state "$RUNNER_TEMP/company-state" --repo-root "$GITHUB_WORKSPACE/$ROOT" "${force[@]}"
+
+    - name: Publish website changes
+      shell: bash
+      env: {CONFIG: '${{ inputs.config }}'}
+      run: |
+        base=$(git rev-parse "origin/$GITHUB_REF_NAME")
+        [ "$(git rev-parse HEAD)" = "$base" ] && exit 0
+        changed=$(git diff --name-only "$base" HEAD)
+        if ! git push -q origin "HEAD:$GITHUB_REF_NAME"; then
+          git fetch -q --depth=50 origin "$GITHUB_REF_NAME" && git rebase -q FETCH_HEAD && git push -q origin "HEAD:$GITHUB_REF_NAME"
+        fi
+        read -r dir deploy < <(python3 -c "import json,sys; s=json.load(open(sys.argv[1])).get('site') or {}; print(s.get('public_dir','-'), s.get('deploy','-'))" "$CONFIG")
+        if [ "${deploy%%:*}" = firebase ] && echo "$changed" | grep -q "^$dir/"; then
+          GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/sa.json" \
+            npx -y firebase-tools@13 deploy --only hosting --project "${deploy#firebase:}" --non-interactive
+        fi
+
+    - name: Save memory
+      if: always()
+      shell: bash
+      env: {BRANCH: '${{ inputs.state-branch }}'}
+      run: |
+        cd "$RUNNER_TEMP/company-state" || exit 0
+        git add -A
+        git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+          commit -qm "Shift $(date -u +%F) [skip ci]" || exit 0
+        git push -q origin "HEAD:$BRANCH"
+
+    - name: Remove the key
+      if: always()
+      shell: bash
+      run: rm -f "$RUNNER_TEMP/sa.json"
+
+    - name: Heartbeat ok
+      if: success() && inputs.healthcheck-url != ''
+      shell: bash
+      env: {HC: '${{ inputs.healthcheck-url }}'}
+      run: curl -fsS -m 10 --retry 3 "$HC" >/dev/null || true
+
+    - name: Heartbeat failed
+      if: failure() && inputs.healthcheck-url != ''
+      shell: bash
+      env: {HC: '${{ inputs.healthcheck-url }}'}
+      run: curl -fsS -m 10 --retry 3 "$HC/fail" >/dev/null || true
